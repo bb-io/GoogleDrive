@@ -17,6 +17,7 @@ namespace Apps.GoogleDrive.Polling;
 public class PollingList(InvocationContext invocationContext) : DriveInvocable(invocationContext)
 {
     private const int ParentIdsPerQuery = 20;
+    private const double DefaultMaxSubfolderLevel = 2;
 
     [PollingEvent("On files deleted in shared drives", "On files deleted in shared drives")]
     public Task<PollingEventResponse<DateMemory, SearchFilesResponse>> OnFilesDeleted(
@@ -31,6 +32,9 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
     {
         var pollingStartedAt = DateTime.UtcNow;
         InvocationContext.Logger?.LogInformation($"Polling started at {pollingStartedAt:O}", null);
+
+        if (filter.IncludeMovedFiles == true)
+            return await PollCreatedOrMovedFilesAsync(request.Memory, filter, pollingStartedAt);
 
         if (request.Memory is null) return CreateEmptyResponse(pollingStartedAt);
 
@@ -78,6 +82,52 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
             items = items.Where(x => x.Id == filter.FileId).ToList();
 
         return items.Count != 0 ? CreateSuccessResponse(items) : CreateEmptyResponse();
+    }
+
+    private async Task<PollingEventResponse<DateMemory, SearchFilesResponse>> PollCreatedOrMovedFilesAsync(
+        DateMemory? memory,
+        OnFileCreatedRequest filter,
+        DateTime pollingStartedAt)
+    {
+        var folderFiles = (await GetFolderFilesAsync(filter.FolderId, filter.IncludeSubfolders, filter.MaxSubfolderLevel))
+            .Where(file => !(file.CreatedTimeDateTimeOffset > pollingStartedAt))
+            .ToList();
+
+        var folderScope = GetFolderScope(filter);
+        var newFiles = SelectNewFiles(folderFiles, memory, folderScope)
+            .Where(file => MatchesNameAndMimeType(file, filter.FileNameContains, filter.MimeType))
+            .ToList();
+
+        InvocationContext.Logger?.LogInformation(
+            $"OnFileCreated polling with moved files: Memory={memory?.LastInteractionDate:O}, FilesInFolder={folderFiles.Count}, Matched={newFiles.Count}",
+            null);
+
+        var response = newFiles.Count != 0
+            ? CreateSuccessResponse(newFiles, pollingStartedAt)
+            : CreateEmptyResponse(pollingStartedAt);
+
+        response.Memory!.TrackedFolderScope = folderScope;
+        response.Memory.KnownFileIds = folderFiles.Select(file => file.Id).ToList();
+
+        return response;
+    }
+
+    private static IEnumerable<File> SelectNewFiles(List<File> folderFiles, DateMemory? memory, string folderScope)
+    {
+        if (memory is null)
+            return [];
+
+        if (memory.TrackedFolderScope != folderScope)
+            return folderFiles.Where(file => file.CreatedTimeDateTimeOffset > memory.LastInteractionDate.ToUniversalTime());
+
+        return folderFiles.ExceptBy(memory.KnownFileIds ?? [], file => file.Id);
+    }
+
+    private static string GetFolderScope(OnFileCreatedRequest filter)
+    {
+        return filter.IncludeSubfolders == true
+            ? FormattableString.Invariant($"{filter.FolderId}|{filter.MaxSubfolderLevel ?? DefaultMaxSubfolderLevel}")
+            : filter.FolderId;
     }
 
     private async Task<PollingEventResponse<DateMemory, SearchFilesResponse>> HandleFilesPolling(
@@ -136,6 +186,20 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
         string dateField,
         DateTime? lastInteractionUpperBound = null)
     {
+        var files = await GetFolderFilesAsync(folderId, includeSubfolders, maxLevel);
+        var lastInteractionUtc = lastInteractionDate.ToUniversalTime();
+        var lastInteractionUpperBoundUtc = lastInteractionUpperBound?.ToUniversalTime();
+
+        return files
+            .Where(file => GetDateValue(file, dateField) is { } dateValue
+                && dateValue > lastInteractionUtc
+                && (lastInteractionUpperBoundUtc is null || dateValue <= lastInteractionUpperBoundUtc.Value))
+            .Where(file => MatchesNameAndMimeType(file, fileNameContains, mimeTypeFilter))
+            .ToList();
+    }
+
+    private async Task<List<File>> GetFolderFilesAsync(string? folderId, bool? includeSubfolders, double? maxLevel)
+    {
         var folderIds = new List<string>();
 
         if (!string.IsNullOrEmpty(folderId))
@@ -144,7 +208,7 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
 
             if (includeSubfolders == true)
             {
-                var effectiveMaxLevel = maxLevel ?? 2;
+                var effectiveMaxLevel = maxLevel ?? DefaultMaxSubfolderLevel;
                 var subfolders = await FolderHelper.GetAllSubfolderIds(this, folderId, effectiveMaxLevel);
                 folderIds.AddRange(subfolders);
             }
@@ -166,20 +230,20 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
             }
         }
 
-        var lastInteractionUtc = lastInteractionDate.ToUniversalTime();
-        var lastInteractionUpperBoundUtc = lastInteractionUpperBound?.ToUniversalTime();
-
         return files
             .DistinctBy(file => file.Id)
             .Where(file => file.MimeType != "application/vnd.google-apps.folder")
-            .Where(file => GetDateValue(file, dateField) is { } dateValue
-                && dateValue > lastInteractionUtc
-                && (lastInteractionUpperBoundUtc is null || dateValue <= lastInteractionUpperBoundUtc.Value))
-            .Where(file => string.IsNullOrWhiteSpace(fileNameContains)
-                || file.Name.Contains(fileNameContains.Trim(), StringComparison.OrdinalIgnoreCase))
-            .Where(file => string.IsNullOrWhiteSpace(mimeTypeFilter)
-                || string.Equals(file.MimeType, mimeTypeFilter.Trim(), StringComparison.OrdinalIgnoreCase))
             .ToList();
+    }
+
+    private static bool MatchesNameAndMimeType(File file, string? fileNameContains, string? mimeTypeFilter)
+    {
+        var matchesName = string.IsNullOrWhiteSpace(fileNameContains)
+            || file.Name.Contains(fileNameContains.Trim(), StringComparison.OrdinalIgnoreCase);
+        var matchesMimeType = string.IsNullOrWhiteSpace(mimeTypeFilter)
+            || string.Equals(file.MimeType, mimeTypeFilter.Trim(), StringComparison.OrdinalIgnoreCase);
+
+        return matchesName && matchesMimeType;
     }
 
     private static DateTime? GetDateValue(File file, string dateField)

@@ -24,4 +24,7 @@ public class OnFileCreatedRequest
     [Display("Mime type", Description = "Return only files with this exact mime type (e.g. application/pdf)")]
     [StaticDataSource(typeof(MimeTypeDataHandler))]
     public string? MimeType { get; set; }
+
+    [Display("Include moved files?", Description = "Also trigger for existing files that are moved into the folder")]
+    public bool? IncludeMovedFiles { get; set; }
 }

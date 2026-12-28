@@ -68,6 +68,7 @@ Before you can connect you need to make sure that:
     Advanced settings:
     - **File name contains** Trigger only for files whose names contain this text.
     - **Mime type** Trigger only for files with this MIME type.
+    - **Include moved files?** Also trigger for existing files that are moved into the folder. By default, moved files are ignored because moving a file does not change its creation date.
 - **On files updated** On files updated in a specified folder.
     Advanced settings:
     - **Folder ID** Trigger only for files in this folder.
