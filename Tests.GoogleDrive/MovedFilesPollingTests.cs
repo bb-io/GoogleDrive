@@ -6,7 +6,6 @@ using Blackbird.Applications.Sdk.Common.Authentication;
 using Blackbird.Applications.Sdk.Common.Invocation;
 using Blackbird.Applications.Sdk.Common.Polling;
 using GoogleDriveTests.Base;
-using Newtonsoft.Json;
 
 namespace Tests.GoogleDrive;
 
@@ -14,142 +13,205 @@ namespace Tests.GoogleDrive;
 public class MovedFilesPollingTests
 {
     private const string WatchedFolderId = "watched-folder";
+    private const string SubfolderId = "subfolder";
     private const string OtherFolderId = "other-folder";
 
     private static readonly DateTime LongAgo = DateTime.UtcNow.AddMonths(-1);
+    private static readonly DateTime PreviousPoll = DateTime.UtcNow.AddMinutes(-30);
+    private static readonly DateTime SincePreviousPoll = DateTime.UtcNow.AddMinutes(-10);
 
     private readonly FakeDriveHandler _drive = new();
 
     [TestMethod]
-    public async Task OnFileCreated_FileMovedIntoEmptyFolder_TriggersOnce()
+    public async Task OnFileCreated_FileMovedIntoFolder_TriggersOnce()
     {
-        _drive.Files.Add(new("moved", "moved.txt", OtherFolderId, LongAgo));
-        var filter = CreateFilter();
+        AddFile("existing", WatchedFolderId);
+        AddFile("moved", WatchedFolderId);
+        AddMove("moved", OtherFolderId, WatchedFolderId);
 
-        var baseline = await PollAsync(null, filter);
-        MoveFile("moved", WatchedFolderId);
-        var afterMove = await PollAsync(baseline.Memory, filter);
-        var nextPoll = await PollAsync(afterMove.Memory, filter);
+        var afterMove = await PollAsync(CreateMemory(), CreateFilter());
+        var nextPoll = await PollAsync(afterMove.Memory, CreateFilter());
 
-        Assert.IsFalse(baseline.FlyBird);
         AssertTriggeredFor(afterMove, "moved");
         Assert.IsFalse(nextPoll.FlyBird);
+        Assert.AreEqual($"items/{WatchedFolderId}", _drive.QueriedAncestorNames.First());
     }
 
     [TestMethod]
-    public async Task OnFileCreated_FileMovedIntoSubfolder_Triggers()
+    public async Task OnFileCreated_SeveralActivityPages_TriggersForAllMovedFiles()
     {
-        _drive.Files.Add(new("subfolder", "Subfolder", WatchedFolderId, LongAgo, FakeDriveHandler.FolderMimeType));
-        _drive.Files.Add(new("moved", "moved.txt", OtherFolderId, LongAgo));
-        var filter = CreateFilter();
-        filter.IncludeSubfolders = true;
+        foreach (var fileId in new[] { "first", "second", "third" })
+        {
+            AddFile(fileId, WatchedFolderId);
+            AddMove(fileId, OtherFolderId, WatchedFolderId);
+        }
 
-        var baseline = await PollAsync(null, filter);
-        MoveFile("moved", "subfolder");
-        var afterMove = await PollAsync(baseline.Memory, filter);
+        var response = await PollAsync(CreateMemory(), CreateFilter());
 
-        AssertTriggeredFor(afterMove, "moved");
+        AssertTriggeredFor(response, "first", "second", "third");
     }
 
     [TestMethod]
-    public async Task OnFileCreated_ExistingFilesInFolder_DoNotTrigger()
+    public async Task OnFileCreated_FileCreatedAndMovedBetweenPolls_TriggersOnce()
     {
-        _drive.Files.Add(new("existing", "existing.txt", WatchedFolderId, LongAgo));
-        var filter = CreateFilter();
+        AddFile("created", WatchedFolderId, createdTime: SincePreviousPoll);
+        AddMove("created", OtherFolderId, WatchedFolderId);
 
-        var baseline = await PollAsync(null, filter);
-        var nextPoll = await PollAsync(baseline.Memory, filter);
+        var response = await PollAsync(CreateMemory(), CreateFilter());
 
-        Assert.IsFalse(baseline.FlyBird);
-        Assert.IsFalse(nextPoll.FlyBird);
+        AssertTriggeredFor(response, "created");
     }
 
     [TestMethod]
-    public async Task OnFileCreated_OptionEnabledOnRunningBird_TriggersOnlyForCreatedFiles()
+    public async Task OnFileCreated_FirstPoll_DoesNotTrigger()
     {
-        _drive.Files.Add(new("existing", "existing.txt", WatchedFolderId, LongAgo));
-        _drive.Files.Add(new("created", "created.txt", WatchedFolderId, DateTime.UtcNow.AddMinutes(-1)));
-        var memory = new DateMemory { LastInteractionDate = DateTime.UtcNow.AddMinutes(-5) };
+        AddFile("moved", WatchedFolderId);
+        AddMove("moved", OtherFolderId, WatchedFolderId);
 
-        var firstPoll = await PollAsync(memory, CreateFilter());
-        var nextPoll = await PollAsync(firstPoll.Memory, CreateFilter());
+        var firstPoll = await PollAsync(null, CreateFilter());
 
-        AssertTriggeredFor(firstPoll, "created");
-        Assert.IsFalse(nextPoll.FlyBird);
+        Assert.IsFalse(firstPoll.FlyBird);
+        Assert.IsNotNull(firstPoll.Memory);
     }
 
     [TestMethod]
-    public async Task OnFileCreated_FolderChanged_DoesNotTriggerForExistingFiles()
+    public async Task OnFileCreated_VeryRecentMove_IsLeftForNextPoll()
     {
-        _drive.Files.Add(new("existing", "existing.txt", OtherFolderId, LongAgo));
+        AddFile("moved", WatchedFolderId);
+        AddMove("moved", OtherFolderId, WatchedFolderId, DateTime.UtcNow);
 
-        var baseline = await PollAsync(null, CreateFilter());
-        var afterFolderChange = await PollAsync(baseline.Memory, CreateFilter(OtherFolderId));
+        var response = await PollAsync(CreateMemory(), CreateFilter());
 
-        Assert.IsFalse(afterFolderChange.FlyBird);
+        Assert.IsFalse(response.FlyBird);
+        Assert.IsTrue(response.Memory!.LastInteractionDate < _drive.Moves.Single().Time);
+        Assert.IsTrue(response.Memory.LastInteractionDate > PreviousPoll);
     }
 
     [TestMethod]
-    public async Task OnFileCreated_FileCreatedWhilePolling_TriggersOnceOnNextPoll()
+    public async Task OnFileCreated_PolledAgainImmediately_KeepsLastInteractionDate()
     {
-        var filter = CreateFilter();
-        var baseline = await PollAsync(null, filter);
+        var memory = new DateMemory { LastInteractionDate = DateTime.UtcNow };
 
-        _drive.Files.Add(new("created", "created.txt", WatchedFolderId, DateTime.UtcNow.AddMinutes(1)));
-        var duringCreation = await PollAsync(baseline.Memory, filter);
-        _drive.Files[0] = _drive.Files[0] with { CreatedTime = DateTime.UtcNow };
-        var nextPoll = await PollAsync(duringCreation.Memory, filter);
-        var lastPoll = await PollAsync(nextPoll.Memory, filter);
+        var response = await PollAsync(memory, CreateFilter());
 
-        Assert.IsFalse(duringCreation.FlyBird);
-        AssertTriggeredFor(nextPoll, "created");
-        Assert.IsFalse(lastPoll.FlyBird);
+        Assert.IsFalse(response.FlyBird);
+        Assert.AreEqual(memory.LastInteractionDate, response.Memory!.LastInteractionDate);
+    }
+
+    [TestMethod]
+    public async Task OnFileCreated_FileMovedOutOfFolder_DoesNotTrigger()
+    {
+        AddFile("moved", OtherFolderId);
+        AddMove("moved", WatchedFolderId, OtherFolderId);
+
+        var response = await PollAsync(CreateMemory(), CreateFilter());
+
+        Assert.IsFalse(response.FlyBird);
+    }
+
+    [TestMethod]
+    public async Task OnFileCreated_FileMovedIntoSubfolder_TriggersOnlyWhenSubfoldersIncluded()
+    {
+        AddFolder(SubfolderId, WatchedFolderId);
+        AddFile("moved", SubfolderId);
+        AddMove("moved", OtherFolderId, SubfolderId);
+
+        var withSubfolders = await PollAsync(CreateMemory(), CreateFilter(includeSubfolders: true));
+        var withoutSubfolders = await PollAsync(CreateMemory(), CreateFilter());
+
+        AssertTriggeredFor(withSubfolders, "moved");
+        Assert.IsFalse(withoutSubfolders.FlyBird);
+    }
+
+    [TestMethod]
+    public async Task OnFileCreated_FileMovedBetweenWatchedFolders_DoesNotTrigger()
+    {
+        AddFolder(SubfolderId, WatchedFolderId);
+        AddFile("moved", SubfolderId);
+        AddMove("moved", WatchedFolderId, SubfolderId);
+
+        var response = await PollAsync(CreateMemory(), CreateFilter(includeSubfolders: true));
+
+        Assert.IsFalse(response.FlyBird);
+    }
+
+    [TestMethod]
+    public async Task OnFileCreated_FolderMovedIntoFolder_TriggersForItsFiles()
+    {
+        AddFolder("moved-folder", WatchedFolderId);
+        AddFolder("nested-folder", "moved-folder");
+        AddFile("existing", WatchedFolderId);
+        AddFile("inside", "moved-folder");
+        AddFile("nested", "nested-folder");
+        AddMove("moved-folder", OtherFolderId, WatchedFolderId);
+
+        var response = await PollAsync(CreateMemory(), CreateFilter(includeSubfolders: true));
+
+        AssertTriggeredFor(response, "inside", "nested");
+    }
+
+    [TestMethod]
+    public async Task OnFileCreated_WatchedFolderItselfMoved_DoesNotTrigger()
+    {
+        AddFile("existing", WatchedFolderId);
+        AddMove(WatchedFolderId, OtherFolderId, "another-folder");
+
+        var response = await PollAsync(CreateMemory(), CreateFilter());
+
+        Assert.IsFalse(response.FlyBird);
     }
 
     [TestMethod]
     public async Task OnFileCreated_MovedFiles_RespectNameAndMimeTypeFilters()
     {
-        _drive.Files.Add(new("match", "Report.pdf", OtherFolderId, LongAgo, "application/pdf"));
-        _drive.Files.Add(new("wrong-name", "Invoice.pdf", OtherFolderId, LongAgo, "application/pdf"));
-        _drive.Files.Add(new("wrong-type", "Report.txt", OtherFolderId, LongAgo));
+        AddMovedFile("match", "Report.pdf", "application/pdf");
+        AddMovedFile("wrong-name", "Invoice.pdf", "application/pdf");
+        AddMovedFile("wrong-type", "Report.txt", "text/plain");
         var filter = CreateFilter();
         filter.FileNameContains = "report";
         filter.MimeType = "application/pdf";
 
-        var baseline = await PollAsync(null, filter);
-        MoveFile("match", WatchedFolderId);
-        MoveFile("wrong-name", WatchedFolderId);
-        MoveFile("wrong-type", WatchedFolderId);
-        var afterMove = await PollAsync(baseline.Memory, filter);
+        var response = await PollAsync(CreateMemory(), filter);
 
-        AssertTriggeredFor(afterMove, "match");
+        AssertTriggeredFor(response, "match");
     }
 
     [TestMethod]
     public async Task OnFileCreated_OptionDisabled_IgnoresMovedFiles()
     {
-        _drive.Files.Add(new("moved", "moved.txt", OtherFolderId, LongAgo));
+        AddFile("moved", WatchedFolderId);
+        AddMove("moved", OtherFolderId, WatchedFolderId);
         var filter = CreateFilter();
         filter.IncludeMovedFiles = null;
 
-        var baseline = await PollAsync(null, filter);
-        MoveFile("moved", WatchedFolderId);
-        var afterMove = await PollAsync(baseline.Memory, filter);
+        var response = await PollAsync(CreateMemory(), filter);
 
-        Assert.IsFalse(afterMove.FlyBird);
-        Assert.IsNull(afterMove.Memory!.KnownFileIds);
+        Assert.IsFalse(response.FlyBird);
+        Assert.AreEqual(0, _drive.QueriedAncestorNames.Count);
     }
 
-    private static OnFileCreatedRequest CreateFilter(string folderId = WatchedFolderId) => new()
+    private static DateMemory CreateMemory() => new() { LastInteractionDate = PreviousPoll };
+
+    private static OnFileCreatedRequest CreateFilter(bool? includeSubfolders = null) => new()
     {
-        FolderId = folderId,
+        FolderId = WatchedFolderId,
+        IncludeSubfolders = includeSubfolders,
         IncludeMovedFiles = true
     };
 
-    private void MoveFile(string fileId, string folderId)
+    private void AddFile(string id, string folderId, DateTime? createdTime = null) =>
+        _drive.Files.Add(new(id, $"{id}.txt", folderId, createdTime ?? LongAgo));
+
+    private void AddFolder(string id, string parentId) =>
+        _drive.Files.Add(new(id, id, parentId, LongAgo, FakeDriveHandler.FolderMimeType));
+
+    private void AddMove(string itemId, string fromFolderId, string toFolderId, DateTime? time = null) =>
+        _drive.Moves.Add(new(itemId, fromFolderId, toFolderId, time ?? SincePreviousPoll));
+
+    private void AddMovedFile(string id, string name, string mimeType)
     {
-        var index = _drive.Files.FindIndex(file => file.Id == fileId);
-        _drive.Files[index] = _drive.Files[index] with { ParentId = folderId };
+        _drive.Files.Add(new(id, name, WatchedFolderId, LongAgo, mimeType));
+        AddMove(id, OtherFolderId, WatchedFolderId);
     }
 
     private Task<PollingEventResponse<DateMemory, SearchFilesResponse>> PollAsync(
@@ -161,20 +223,11 @@ public class MovedFilesPollingTests
             AuthenticationCredentialsProviders = [new AuthenticationCredentialsProvider("access_token", "fake-token")]
         });
         polling.Client.HttpClient.MessageHandler.InnerHandler = _drive;
+        polling.ActivityClient.HttpClient.MessageHandler.InnerHandler = _drive;
 
         return polling.OnFileCreated(
-            new PollingEventRequest<DateMemory> { Memory = RestoreMemory(memory), PollingTime = DateTime.UtcNow },
+            new PollingEventRequest<DateMemory> { Memory = memory, PollingTime = DateTime.UtcNow },
             filter);
-    }
-
-    private static DateMemory? RestoreMemory(DateMemory? memory)
-    {
-        var restored = JsonConvert.DeserializeObject<DateMemory>(JsonConvert.SerializeObject(memory));
-
-        if (restored?.KnownFileIds?.Count == 0)
-            restored.KnownFileIds = null;
-
-        return restored;
     }
 
     private static void AssertTriggeredFor(

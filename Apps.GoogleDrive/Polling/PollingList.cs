@@ -1,4 +1,5 @@
-﻿using Apps.GoogleDrive.Helper;
+﻿using Apps.GoogleDrive.Clients;
+using Apps.GoogleDrive.Helper;
 using Apps.GoogleDrive.Invocables;
 using Apps.GoogleDrive.Models.Storage.Responses;
 using Apps.GoogleDrive.Polling.Models;
@@ -7,6 +8,7 @@ using Apps.GoogleDrive.Utils;
 using Blackbird.Applications.Sdk.Common.Invocation;
 using Blackbird.Applications.Sdk.Common.Polling;
 using Blackbird.Applications.SDK.Blueprints;
+using Google.Apis.DriveActivity.v2.Data;
 using System.Diagnostics;
 using File = Google.Apis.Drive.v3.Data.File;
 using FileInfo = Apps.GoogleDrive.Models.Storage.Responses.FileInfo;
@@ -18,6 +20,10 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
 {
     private const int ParentIdsPerQuery = 20;
     private const double DefaultMaxSubfolderLevel = 2;
+    private const string ActivityItemPrefix = "items/";
+    private static readonly TimeSpan ActivityIndexingDelay = TimeSpan.FromMinutes(2);
+
+    public GoogleDriveActivityClient ActivityClient { get; } = new(invocationContext.AuthenticationCredentialsProviders);
 
     [PollingEvent("On files deleted in shared drives", "On files deleted in shared drives")]
     public Task<PollingEventResponse<DateMemory, SearchFilesResponse>> OnFilesDeleted(
@@ -89,46 +95,91 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
         OnFileCreatedRequest filter,
         DateTime pollingStartedAt)
     {
-        var folderFiles = (await GetFolderFilesAsync(filter.FolderId, filter.IncludeSubfolders, filter.MaxSubfolderLevel))
-            .Where(file => !(file.CreatedTimeDateTimeOffset > pollingStartedAt))
-            .ToList();
+        if (memory is null) return CreateEmptyResponse(pollingStartedAt);
 
-        var folderScope = GetFolderScope(filter);
-        var newFiles = SelectNewFiles(folderFiles, memory, folderScope)
+        var windowStart = memory.LastInteractionDate.ToUniversalTime();
+        var windowEnd = pollingStartedAt - ActivityIndexingDelay;
+        if (windowEnd <= windowStart) return CreateEmptyResponse(memory.LastInteractionDate);
+
+        var folderIds = await GetFolderIdsAsync(filter.FolderId, filter.IncludeSubfolders, filter.MaxSubfolderLevel);
+        var folderFiles = await GetFilesInFoldersAsync(folderIds);
+        var movedItemIds = await GetMovedItemIdsAsync(filter, folderIds, windowStart, windowEnd);
+
+        var newFiles = folderFiles
+            .Where(file => IsCreatedWithin(file, windowStart, windowEnd) || IsMoved(file, movedItemIds))
             .Where(file => MatchesNameAndMimeType(file, filter.FileNameContains, filter.MimeType))
             .ToList();
 
         InvocationContext.Logger?.LogInformation(
-            $"OnFileCreated polling with moved files: Memory={memory?.LastInteractionDate:O}, FilesInFolder={folderFiles.Count}, Matched={newFiles.Count}",
+            $"OnFileCreated polling with moved files: WindowStart={windowStart:O}, WindowEnd={windowEnd:O}, MovedItems={movedItemIds.Count}, Matched={newFiles.Count}",
             null);
 
-        var response = newFiles.Count != 0
-            ? CreateSuccessResponse(newFiles, pollingStartedAt)
-            : CreateEmptyResponse(pollingStartedAt);
-
-        response.Memory!.TrackedFolderScope = folderScope;
-        response.Memory.KnownFileIds = folderFiles.Select(file => file.Id).ToList();
-
-        return response;
+        return newFiles.Count != 0
+            ? CreateSuccessResponse(newFiles, windowEnd)
+            : CreateEmptyResponse(windowEnd);
     }
 
-    private static IEnumerable<File> SelectNewFiles(List<File> folderFiles, DateMemory? memory, string folderScope)
+    private static bool IsCreatedWithin(File file, DateTime windowStart, DateTime windowEnd) =>
+        file.CreatedTimeDateTimeOffset > windowStart && file.CreatedTimeDateTimeOffset <= windowEnd;
+
+    private static bool IsMoved(File file, HashSet<string> movedItemIds) =>
+        movedItemIds.Contains(file.Id) || file.Parents?.Any(movedItemIds.Contains) == true;
+
+    private async Task<HashSet<string>> GetMovedItemIdsAsync(
+        OnFileCreatedRequest filter,
+        List<string> folderIds,
+        DateTime windowStart,
+        DateTime windowEnd)
     {
-        if (memory is null)
-            return [];
+        var activities = await GetMoveActivitiesAsync(filter.FolderId, windowStart, windowEnd);
+        var movedItemIds = activities
+            .SelectMany(activity => GetItemIdsMovedFromOutside(activity, folderIds))
+            .Where(itemId => itemId != filter.FolderId)
+            .ToHashSet();
 
-        if (memory.TrackedFolderScope != folderScope)
-            return folderFiles.Where(file => file.CreatedTimeDateTimeOffset > memory.LastInteractionDate.ToUniversalTime());
+        var maxSubfolderLevel = filter.MaxSubfolderLevel ?? DefaultMaxSubfolderLevel;
+        foreach (var movedFolderId in movedItemIds.Intersect(folderIds).ToList())
+            movedItemIds.UnionWith(await FolderHelper.GetAllSubfolderIds(this, movedFolderId, maxSubfolderLevel));
 
-        return folderFiles.ExceptBy(memory.KnownFileIds ?? [], file => file.Id);
+        return movedItemIds;
     }
 
-    private static string GetFolderScope(OnFileCreatedRequest filter)
+    private async Task<List<DriveActivity>> GetMoveActivitiesAsync(string rootFolderId, DateTime windowStart, DateTime windowEnd)
     {
-        return filter.IncludeSubfolders == true
-            ? FormattableString.Invariant($"{filter.FolderId}|{filter.MaxSubfolderLevel ?? DefaultMaxSubfolderLevel}")
-            : filter.FolderId;
+        var activities = new List<DriveActivity>();
+        var query = new QueryDriveActivityRequest
+        {
+            AncestorName = ActivityItemPrefix + rootFolderId,
+            Filter = $"time > {ToUnixMilliseconds(windowStart)} AND time <= {ToUnixMilliseconds(windowEnd)} AND detail.action_detail_case:MOVE"
+        };
+
+        do
+        {
+            var response = await ExecuteWithErrorHandlingAsync(() =>
+                RetryHandler.ExecuteAsync(() => ActivityClient.Activity.Query(query).ExecuteAsync()));
+
+            activities.AddRange(response.Activities ?? []);
+            query.PageToken = response.NextPageToken;
+        } while (!string.IsNullOrEmpty(query.PageToken));
+
+        return activities;
     }
+
+    private static IEnumerable<string> GetItemIdsMovedFromOutside(DriveActivity activity, List<string> folderIds)
+    {
+        return (activity.Actions ?? [])
+            .Where(action => action.Detail?.Move is { } move && !IsMovedFromAny(move, folderIds))
+            .SelectMany(action => action.Target is null ? activity.Targets ?? [] : [action.Target])
+            .Where(target => target.DriveItem?.Name is not null)
+            .Select(target => ToItemId(target.DriveItem.Name));
+    }
+
+    private static bool IsMovedFromAny(Move move, List<string> folderIds) =>
+        move.RemovedParents?.Any(parent => parent.DriveItem?.Name is { } name && folderIds.Contains(ToItemId(name))) == true;
+
+    private static string ToItemId(string activityItemName) => activityItemName[ActivityItemPrefix.Length..];
+
+    private static long ToUnixMilliseconds(DateTime utcDate) => new DateTimeOffset(utcDate).ToUnixTimeMilliseconds();
 
     private async Task<PollingEventResponse<DateMemory, SearchFilesResponse>> HandleFilesPolling(
         PollingEventRequest<DateMemory> request, Func<File, bool> filter)
@@ -186,7 +237,8 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
         string dateField,
         DateTime? lastInteractionUpperBound = null)
     {
-        var files = await GetFolderFilesAsync(folderId, includeSubfolders, maxLevel);
+        var folderIds = await GetFolderIdsAsync(folderId, includeSubfolders, maxLevel);
+        var files = await GetFilesInFoldersAsync(folderIds);
         var lastInteractionUtc = lastInteractionDate.ToUniversalTime();
         var lastInteractionUpperBoundUtc = lastInteractionUpperBound?.ToUniversalTime();
 
@@ -198,7 +250,7 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
             .ToList();
     }
 
-    private async Task<List<File>> GetFolderFilesAsync(string? folderId, bool? includeSubfolders, double? maxLevel)
+    private async Task<List<string>> GetFolderIdsAsync(string? folderId, bool? includeSubfolders, double? maxLevel)
     {
         var folderIds = new List<string>();
 
@@ -214,6 +266,11 @@ public class PollingList(InvocationContext invocationContext) : DriveInvocable(i
             }
         }
 
+        return folderIds;
+    }
+
+    private async Task<List<File>> GetFilesInFoldersAsync(List<string> folderIds)
+    {
         var files = new List<File>();
 
         if (folderIds.Count == 0)
